@@ -563,6 +563,22 @@ async function runTests(): Promise<void> {
     assert.deepEqual([rx.relayedPackets - sends, rx.linkQueries - linkChecks, waits - waited], [2, 4, 1]);
     assert.deepEqual([offRx.relayedPackets, offRx.linkQueries], [1, 1]);
 
+    /* Downlink seq-62 wrap bug (spec §2.3): A1 00 00 00 00 00 00 00 overwrites bytes 0..7 of the reply.
+     * Detection and normal commands retry once immediately; SIMULATE_DELTA is not resent. */
+    const wrapRx = new MockGloriousReceiverHidDevice(new MockGloriousSeriesOneProHidDevice("open-directional-dpi-v1"));
+    wrapRx.wrapNextReplies = 1;
+    const wrapClient = new OpenMouseDirectionalDpiClient(wrapRx);
+    const wrapT0 = Date.now();
+    assert.equal((await wrapClient.detectCapabilities()).firmwareKind, "open-directional-dpi-v1");
+    assert.equal(wrapRx.relayedPackets, 3); // 0x81 (wrapped) + 0x81 retry + GET_CAPABILITIES
+    wrapRx.wrapNextReplies = 1;
+    assert.equal((await wrapClient.getProfile()).baseDpi, 800);
+    assert.equal(wrapRx.relayedPackets, 5); // GET_PROFILE (wrapped) + GET_PROFILE retry
+    assert.ok(Date.now() - wrapT0 < 1000, "wrap overwrite waited for the 2 s deadline");
+    wrapRx.wrapNextReplies = 1;
+    await assert.rejects(wrapClient.simulateDelta(0, 100), /overwritten by receiver downlink wrap/);
+    assert.equal(wrapRx.relayedPackets, 6); // SIMULATE_DELTA sent only once
+
     const cable = new MockGloriousSeriesOneProHidDevice("open-directional-dpi-v1");
     assert.equal(preferCable([rx, cable]), cable);
     assert.equal(preferCable([rx]), rx);

@@ -2,7 +2,7 @@
 
 Adds Open Directional DPI to the Glorious Series One Pro (Compx CM2856: nRF52840 + PAW3370) running stock firmware `CM2856_Mouse_USB v1.00.00`. The build appends the patch code to the stock image, redirects four stock call sites to it (boot, the vendor Feature-report handler, two sensor reads) and replaces the sensor DPI writer instruction and the two 2.4 GHz reply-length reads; it asserts that every other byte equals the stock image. Profiles arrive as an HID feature report, over the cable or through the 2.4 GHz receiver, and can be saved to flash.
 
-Status (2026-11-13): build `21ea252` is verified on a retail mouse, by cable and through the receiver ([Verified on hardware](#verified-on-hardware)). No build after `21ea252` has run on hardware, and nothing has been run on Windows or macOS ([Not yet tested on hardware](#not-yet-tested-on-hardware)).
+Status (2026-11-26): build `21ea252` (cable and 2.4 GHz receiver) and the 2026-11-19 LED-chord fix build (cable) are verified on a retail mouse ([Verified on hardware](#verified-on-hardware)). Nothing has been run on Windows or macOS ([Not yet tested on hardware](#not-yet-tested-on-hardware)).
 
 | File | |
 | :--- | :--- |
@@ -96,13 +96,14 @@ python3 tools/odd_profile.py load profile.json --save
 
 ### Link wait and retry
 
-- Through the receiver, requests failed with `0xA4` while the mouse was still or only scrolling, and worked while it moved (retail mouse, 2026-11-13; cause unknown).
-- So `odd_profile.py`, `calibrate.html` and the `integrations/openmouse` client ask the receiver before every relayed request whether it can reach the mouse (the receiver's own link-state query `0x89`).
+- Through the receiver, requests failed with `0xA4` while the mouse was still or only scrolling, and worked while it moved (retail mouse, 2026-11-13; cause unknown). Cold connects also show a stock connect race / half-link (`0x89` can briefly read `01` and drop back `00` ~462 ms later, Verified 2026-11-26; mouse-firmware-re `platforms/compx-nrf52/radio-protocol.md` §3.3).
+- So `odd_profile.py`, `calibrate.html` and the `integrations/openmouse` client ask the receiver before every relayed request whether it can reach the mouse (the receiver's own link-state query `0x89`; both `01` linked and `00` unlinked Verified on hardware).
 - With no link they ask you to move or click the mouse and wait up to 15 s. A request that still ends in `0xA4` is sent once more, except `SIMULATE_DELTA` ([`spec/hid-protocol-v1.md`](../../spec/hid-protocol-v1.md) §2.3).
+- They also retry once immediately (except `SIMULATE_DELTA`) if the receiver's downlink sequence-62 wrap bug (`R[8] = 62 -> 0`, Verified on hardware 2026-11-26) overwrites bytes `0..7` of the reply buffer with `A1 00 00 00 00 00 00 00`.
 - Nothing changes on the cable.
-- Only checked against fakes; not yet run on hardware (2026-11-13).
+- Checked against fakes; not yet run end-to-end on hardware.
 
-The radio link itself stays as stock. Changing it would need new receiver firmware (the receiver has never been flashed and its bootloader is untested) or a reimplementation of Compx's undocumented radio format.
+The radio link itself stays as stock. Changing it would need new receiver firmware (the receiver has never been flashed and its bootloader is untested) or a reimplementation of Compx's radio protocol (now documented in mouse-firmware-re `platforms/compx-nrf52/radio-protocol.md` §7).
 
 ## Windows and macOS (untested)
 
@@ -143,13 +144,13 @@ There are two ways in: `apply_patch.py`, the flasher and `odd_profile.py` throug
 
 - The patch resets the direction estimator after the profile's idle gap (default 50 ms). It counts stock sensor-read calls as milliseconds: one per 1 ms TIMER1 tick while the mouse is still (from the stock disassembly).
 - Verified on the cable (2026-11-13, `21ea252`): with the mouse still, the clock in `GET_CAPABILITIES` bytes `20..23`, read once a second for 12 s, ran at 1000.0 ticks/s. The reset itself is checked in Unicorn (test 10).
-- Over 2.4 GHz the rate was not measured: relayed requests failed while the mouse was still ([Link wait and retry](#link-wait-and-retry)). Inferred to be the same: TIMER1 runs in every awake radio state (linked, retrying, searching) and stops only on the way into System OFF (stock disassembly and Unicorn emulation, 2026-11-13).
+- Verified over 2.4 GHz (2026-11-17, `21ea252` through `258a:2031`): across 8 samples (`6.794 s`) with the mouse still (`0` motion reports), the clock counted `6,793` ticks (`999.9` ticks/s; `1,000` ticks/s on consecutive `1.000 s` intervals).
 - `505404c` has no idle reset.
 
 ### DPI tracking and DPI shift
 
 - A profile with `onlyAtBaseDpi` applies only while the sensor runs at its `baseDpi`. The patch records the DPI the stock firmware writes to the sensor (a hook on the stock sensor DPI writer instruction at `0x17864`, which every DPI path calls), so a held DPI-shift key turns the curve off.
-- Emulation only (Unicorn test 11, 2026-11-13), builds after `56afbb4`. Up to `56afbb4` the patch used the stock active DPI at `0x20003068`, which misses a held DPI-shift key ([porting checklist](../../docs/porting-checklist.md)).
+- The stock DPI-shift mechanism itself (group 3 `0x00` key assignment `07 01 05 ...`) is Verified on a retail mouse (2026-11-26: `1600 -> 400 -> 1600`); Hook 4 (`sensor_dpi` during a held DPI shift, builds after `56afbb4`) is checked in Unicorn (test 11) and not yet verified live on hardware with a held shift key. Up to `56afbb4` the patch used the stock active DPI at `0x20003068`, which misses a held DPI-shift key ([porting checklist](../../docs/porting-checklist.md)).
 - In `calibrate.html`, tick "Only at this DPI" and enter that stage's DPI as the base CPI.
 
 ### Stock onboard profiles
@@ -206,8 +207,7 @@ Verified on a retail mouse (2026-11-13), flashed with the read-back-verified fla
 ## Not yet tested on hardware
 
 - `calibrate.html` with the mouse in a real browser (**Send to mouse**, **Save on mouse**, **Turn curve off for calibration**).
-- The idle-clock rate over 2.4 GHz (inferred, see [Idle-reset clock](#idle-reset-clock)).
-- The link wait and retry through the receiver.
-- `sensor_dpi` with a held DPI-shift key (Unicorn test 11 only).
-- The ZMK board for this mouse in mouse-firmware-re (`devices/glorious-series-one-pro/zmk-board/`, never flashed), whose boot chord is separate code from the patch's.
-- Any build after `21ea252`, and anything on Windows or macOS.
+- The link wait, `0xA4` retry, and downlink seq-62 wrap-overwrite retry through the receiver.
+- `sensor_dpi` with a held DPI-shift key on a post-`56afbb4` patch build (Unicorn test 11 only; stock DPI shift itself is Verified, 2026-11-26).
+- The ZMK board for this mouse in mouse-firmware-re (`devices/glorious-series-one-pro/zmk-board/`, never flashed; now has a CI-verified PAW3370 driver that `adapters/zephyr` can wrap), whose boot chord is separate code from the patch's.
+- Anything on Windows or macOS.
