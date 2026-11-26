@@ -642,6 +642,25 @@ const LINK_WAIT_MS = 15000;
 const MOUSE_UNREACHABLE =
   "The receiver cannot reach the mouse (switched off, asleep or out of range). Move or click it and try again, or use the cable.";
 
+/**
+ * Stock 258a:2031 downlink seq-62 wrap bug (spec/hid-protocol-v1.md §2.3): when the last
+ * chunk of a relayed request is duplicated at sequence 62 -> 0, the mouse executes a zeroed
+ * group-0 cmd 0x00 whose 8-byte reply overwrites bytes 0..7 of the receiver reply buffer.
+ */
+function isWrapOverwrite(resp: Uint8Array): boolean {
+  return (
+    resp.length >= 8 &&
+    resp[0] === DDPI_STATUS_OK &&
+    resp[1] === 0 &&
+    resp[2] === 0 &&
+    resp[3] === 0 &&
+    resp[4] === 0 &&
+    resp[5] === 0 &&
+    resp[6] === 0 &&
+    resp[7] === 0
+  );
+}
+
 /** Only this interface is probed (§6.3 rule 1); any other device keeps the Feature report path */
 function isQmkRawHid(t: WebHidFeatureTransport | WebHidRawTransport): t is WebHidRawTransport {
   return (
@@ -974,7 +993,8 @@ export class OpenMouseDirectionalDpiClient {
         r[1] === 0x50 &&
         r[4] === seq &&
         r[5] === DDPI_HID_NAMESPACE &&
-        r[6] === opcode
+        r[6] === opcode,
+      true
     ).catch((err: unknown) => {
       if (!mayNotAnswer) throw err;
       return undefined; // e.g. the device left the bus while resetting
@@ -982,6 +1002,12 @@ export class OpenMouseDirectionalDpiClient {
     if (resp === "unreachable") {
       if (!resend) throw new Error(MOUSE_UNREACHABLE);
       return this.sendCommand(opcode, slot, payload, mayNotAnswer, false);
+    }
+    if (resp === "wrap") {
+      if (resend) return this.sendCommand(opcode, slot, payload, mayNotAnswer, false);
+      throw new Error(
+        `No answer to opcode 0x${opcode.toString(16)} (overwritten by receiver downlink wrap)`
+      );
     }
     if (resp === undefined) {
       if (mayNotAnswer) return new Uint8Array(0);
@@ -1010,10 +1036,13 @@ export class OpenMouseDirectionalDpiClient {
    * return the previous answer. The receiver shows 0xA0 while a request is pending
    * and 0xA4 while the link is down; 0xA4 can be transient (SAVE_FLASH), so only
    * a 0xA4 at the deadline means the mouse is unreachable: "unreachable".
+   * When `checkWrap` is true on the relay path, an A1 00 00 00 00 00 00 00 prefix
+   * means the downlink seq-62 wrap bug overwrote the reply: "wrap".
    */
   private async pollAnswer(
-    isAnswer: (resp: Uint8Array) => boolean
-  ): Promise<Uint8Array | "unreachable" | undefined> {
+    isAnswer: (resp: Uint8Array) => boolean,
+    checkWrap = false
+  ): Promise<Uint8Array | "unreachable" | "wrap" | undefined> {
     const deadline = Date.now() + ANSWER_DEADLINE_MS;
     for (let i = 0; ; i++) {
       if (i > 0) await new Promise((r) => setTimeout(r, ANSWER_POLL_MS));
@@ -1022,6 +1051,7 @@ export class OpenMouseDirectionalDpiClient {
       /* Strip leading Report ID 0x00 if WebHID/HIDAPI returned 65 bytes */
       const resp = raw.length === 65 && raw[0] === 0x00 ? raw.subarray(1, 65) : raw;
       if (isAnswer(resp)) return resp;
+      if (this.relay && checkWrap && isWrapOverwrite(resp)) return "wrap";
       if (Date.now() >= deadline) return this.relay && resp[0] === 0xa4 ? "unreachable" : undefined;
     }
   }
@@ -1064,11 +1094,15 @@ export class OpenMouseDirectionalDpiClient {
     /* A finished answer echoes the query; stock firmware that does not echo it
      * costs the whole deadline */
     const resp = await this.pollAnswer(
-      (r) => r[0] === 0xa1 && r[4] === 0x00 && r[5] === 0x81
+      (r) => r[0] === 0xa1 && r[4] === 0x00 && r[5] === 0x81,
+      true
     );
     if (resp === "unreachable") {
       if (!resend) throw new Error(MOUSE_UNREACHABLE);
       return this.gloriousVersionHasPatchStamp(false);
+    }
+    if (resp === "wrap") {
+      return resend ? this.gloriousVersionHasPatchStamp(false) : false;
     }
     const at = this.relay ? 12 : 16;
     return resp !== undefined && String.fromCharCode(...resp.subarray(at, at + 4)) === "DP01";

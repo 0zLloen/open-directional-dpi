@@ -360,6 +360,8 @@ export class MockGloriousReceiverHidDevice implements WebHidFeatureTransport {
   public localPackets = 0;
   public linkQueries = 0;
   public linkDownQueries = 0;
+  /** Simulate the downlink seq-62 wrap bug on the next N relayed replies (overwrites bytes 0..7 with A1 00..00) */
+  public wrapNextReplies = 0;
   /** Requests with [2] = 0x02, forwarded to the mouse or not */
   public relayedPackets = 0;
   public readonly mouse: MockGloriousSeriesOneProHidDevice;
@@ -404,6 +406,10 @@ export class MockGloriousReceiverHidDevice implements WebHidFeatureTransport {
     await this.mouse.sendFeatureReport(reportId, this.toMouse);
     const reply = new Uint8Array((await this.mouse.receiveFeatureReport(reportId)).buffer);
     this.radio.set(reply.subarray(0, radioBytes(reply[3]! + 6)));
+    if (this.wrapNextReplies > 0) {
+      this.wrapNextReplies--;
+      this.radio.set([DDPI_STATUS_OK, 0, 0, 0, 0, 0, 0, 0], 0);
+    }
   }
 
   async receiveFeatureReport(reportId: number): Promise<DataView> {

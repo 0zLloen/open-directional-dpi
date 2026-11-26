@@ -252,6 +252,8 @@
 
     // GET_REPORT until ok(reply), for up to 2 s: a save through the receiver answers after ~770 ms,
     // with a transient 0xA4 first. Only a final 0xA4 means the receiver cannot reach the mouse: "a4".
+    // Through the receiver, A1 00 00 00 00 00 00 00 means the downlink seq-62 wrap bug overwrote the
+    // reply (spec/hid-protocol-v1.md §2.3): "wrap".
     async function poll(dev, relay, ok) {
       let r = new Uint8Array(0);
       for (const end = performance.now() + 2000; performance.now() < end; ) {
@@ -260,6 +262,7 @@
         r = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
         if (r.length === 65 && r[0] === 0) r = r.subarray(1); // some platforms return the report ID
         if (ok(r)) return r;
+        if (relay && r.length >= 8 && r[0] === 0xa1 && r.subarray(1, 8).every((b) => b === 0)) return "wrap";
       }
       return relay && r[0] === 0xa4 ? "a4" : null;
     }
@@ -285,14 +288,17 @@
     }
 
     // send() sends one request and returns its answer check. Through the receiver: the link check first,
-    // and after a final 0xA4 the check and send() once more (a new seq). Every opcode this page sends
-    // may be sent twice (no SIMULATE_DELTA, no ENTER_BOOTLOADER).
+    // and after a final 0xA4 or a downlink seq-62 wrap overwrite, the check and send() once more (a new
+    // seq). Every opcode this page sends may be sent twice (no SIMULATE_DELTA, no ENTER_BOOTLOADER).
     async function exchange(c, send) {
       for (let resend = true; ; resend = false) {
         if (c.relay) await waitForLink(c);
         const r = await poll(c.dev, c.relay, await send());
-        if (r !== "a4") return r;
-        if (!resend) throw new Error(UNREACHABLE);
+        if (r !== "a4" && r !== "wrap") return r;
+        if (!resend) {
+          if (r === "a4") throw new Error(UNREACHABLE);
+          return null;
+        }
       }
     }
 

@@ -58,6 +58,7 @@ FEATURE_USAGE, QMK_USAGE = (0xFFFF, 0x0000), (0xFF60, 0x61)  # spec 1 (Glorious 
 QMK_RDESC = bytes.fromhex("0660ff0961a101")  # QMK raw HID report descriptor start (spec 6.1)
 SYSFS = Path("/sys/class/hidraw")
 LINK_POLL_S, LINK_WAIT_S = 0.1, 15  # receiver link query: repeat interval, then give up (spec 2.3)
+WRAP_OVERWRITE = b"\xA1" + bytes(7)  # receiver downlink seq-62 wrap bug overwrite (spec 2.3)
 WAIT_MSG = "Waiting for the mouse: move it or click a button (the receiver has no link to it)."
 UNREACHABLE_MSG = ("The receiver cannot reach the mouse (switched off, asleep or out of range). Move or click it and try "
                    "again, or use the cable.")
@@ -247,6 +248,11 @@ class Device:
     def get(self) -> bytes:
         return self.io.get_feature()
 
+    def wrap_overwrite(self, r: bytes) -> bool:
+        """Stock 258a:2031 downlink seq-62 wrap bug (spec 2.3): a duplicated last chunk runs a zeroed group-0
+        cmd 0x00 on the mouse, overwriting bytes 0..7 of the receiver reply buffer with A1 00 00 00 00 00 00 00."""
+        return self.relay and r[:8] == WRAP_OVERWRITE
+
     def has_dp01_stamp(self, resend: bool = True) -> bool:
         """Stock Glorious firmware-version query. The patch stamps 'DP01' at bytes 16..19 and, since it can
         relay over 2.4 GHz, also at 12..15 (only the first 16 bytes of this reply travel over the radio). The
@@ -254,21 +260,23 @@ class Device:
         if self.relay:
             self.wait_for_link()
         self.set(bytes([0, 0, 0x02, 0x0A, 0x00, 0x81] if self.relay else [0, 0, 0x00, 0x06, 0x00, 0x81]))
-        r = self.poll(lambda r: r[0] == 0xA1 and r[5] == 0x81)
+        r = self.poll(lambda r: r[0] == 0xA1 and r[5] == 0x81, stop=self.wrap_overwrite)
         if r[0] == 0xA1 and r[5] == 0x81:
             return r[12:16] == b"DP01" or (not self.relay and r[16:20] == b"DP01")
+        if self.wrap_overwrite(r):
+            return resend and self.has_dp01_stamp(False)
         return self.lost(r, resend) and self.has_dp01_stamp(False)
 
-    def poll(self, ok, seconds: float = 2.0) -> bytes:
-        """GET_REPORT until ok(reply) or the deadline; returns the last reply either way. Through the receiver,
-        0xA4 (link down) can be transient: SAVE_FLASH's page erase stalls the mouse's radio, the receiver shows
-        0xA4 after ~270 ms and the real reply still arrives (~770 ms on a retail mouse). So only a final 0xA4
-        counts (see lost())."""
+    def poll(self, ok, seconds: float = 2.0, stop=None) -> bytes:
+        """GET_REPORT until ok(reply), stop(reply), or the deadline; returns the last reply either way. Through
+        the receiver, 0xA4 (link down) can be transient: SAVE_FLASH's page erase stalls the mouse's radio, the
+        receiver shows 0xA4 after ~270 ms and the real reply still arrives (~770 ms on a retail mouse). So only
+        a final 0xA4 counts (see lost())."""
         deadline, r = time.monotonic() + seconds, b""
         while time.monotonic() < deadline:
             time.sleep(0.005)
             r = self.get()
-            if ok(r):
+            if ok(r) or (stop and stop(r)):
                 break
         return r
 
@@ -334,9 +342,9 @@ class Device:
                 self.wait_for_link()
                 req[2], req[3] = 0x02, 0x3A  # relay envelope, outside the CRC (see module docstring)
             self.set(bytes(req))
-            r = self.poll(ok)
+            r = self.poll(ok, stop=self.wrap_overwrite)
         if not ok(r):
-            if self.lost(r, resend):  # new seq and CRC; this tool sends neither SIMULATE_DELTA nor ENTER_BOOTLOADER
+            if (self.wrap_overwrite(r) and resend) or self.lost(r, resend):
                 return self.command(opcode, payload, False)
             raise RuntimeError(f"no answer to opcode 0x{opcode:02X}")
         if r[3] != 0xA1:

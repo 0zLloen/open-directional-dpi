@@ -64,10 +64,10 @@ class Fake:
     A list of those applies to successive requests, the last one repeating. link(t): what the 0x89 query answers
     (None: 0xA3, as for a command the receiver does not know)."""
 
-    def __init__(self, clock, receiver, stamp=(12, 16), stall=None, broken=False, link=lambda t: True):
+    def __init__(self, clock, receiver, stamp=(12, 16), stall=None, broken=False, link=lambda t: True, wrap=()):
         self.clock, self.receiver, self.stamp, self.stall, self.broken = clock, receiver, stamp, stall or {}, broken
-        self.link = link
-        self.sent, self.shown, self.buf, self.pending = [], [], bytes(64), None
+        self.link, self.wrap = link, set(wrap)
+        self.sent, self.shown, self.buf, self.pending, self.relayed = [], [], bytes(64), None, 0
 
     def set_feature(self, buf):
         if self.broken:
@@ -82,6 +82,7 @@ class Fake:
             link = b"\xA3" + body[1:7] if self.link is None else b"\xA1" + body[1:6] + bytes([bool(self.link(self.clock.t))])
             self.buf, self.pending = link + body[7:], None
         else:
+            self.relayed += 1
             s = self.stall.get(body[6], (None, 0.008))
             self.pending = body, self.clock.t, *(s if isinstance(s, tuple) else s.pop(0) if len(s) > 1 else s[0])
 
@@ -93,7 +94,11 @@ class Fake:
                 self.shown.append(0xA4 if down_from is not None and dt >= down_from else 0xA0)
                 return bytes(self.shown[-1:]) + body[1:]
             n = body[3] + 6
-            self.buf = mouse(body[:n].ljust(64, b"\x00"), self.stamp, relayed=True)[:n] + body[n:]
+            reply = mouse(body[:n].ljust(64, b"\x00"), self.stamp, relayed=True)[:n] + body[n:]
+            if self.relayed in self.wrap:
+                # Downlink seq-62 wrap bug: zeroed cmd 0x00 reply A1 00 00 00 00 00 00 00 overwrites bytes 0..7
+                reply = op.WRAP_OVERWRITE + reply[8:]
+            self.buf = reply
             self.pending = None
         return self.buf
 
@@ -294,6 +299,18 @@ class DeviceLayer(unittest.TestCase):
         self.assertGreaterEqual(self.clock.t, 1.0)
         self.assertGreater(sum(p == LINK_QUERY for p in dev.io.sent), 10)  # every ~0.1 s until the link is up
         self.assertEqual(dev.io.sent[-2], LINK_QUERY)  # and once more before GET_CAPS
+
+    def test_wrap_overwrite_retries_immediately_on_detection_and_command(self):
+        # Relayed request #1 (0x81 version probe) and #3 (first GET_PROFILE) hit the downlink seq-62 wrap bug.
+        self.node("hidraw3", RECEIVER, wrap={1, 3})
+        dev = op.find_device(None)
+        self.assertTrue(dev.relay)
+        self.assertEqual(dev.command(op.GET_PROFILE)[:4], bytes(4))
+        # Both recovered immediately without waiting for the 2 s poll timeout
+        self.assertLess(self.clock.t, 0.2)
+        relayed = [p for p in dev.io.sent if p != LINK_QUERY]
+        self.assertEqual(len(relayed), 4)  # 0x81 (wrapped) + 0x81 retry + GET_PROFILE (wrapped) + GET_PROFILE retry
+        self.assertEqual(relayed[3][4], relayed[2][4] + 1)  # retried command gets a new seq
 
     def test_unknown_link_state_sends_the_request(self):
         self.node("hidraw3", RECEIVER, link=None)  # no 0x89 answer within 2 s: unknown, taken as linked

@@ -277,8 +277,9 @@ void ddpi_paw3370_burst_wrapper(void) {
      * per tick at 0x131D8 while the sensor's motion pin is low. So a gap without motion
      * counts 1 call per ms. A stalled main loop merges ticks, which only delays the reset.
      * Measured on the cable (21ea252, 2026-11-13): 1000.0 calls/s with the mouse still.
-     * Over 2.4 GHz not measured; inferred the same: TIMER1 runs in every awake radio state and
-     * stops only on the way into System OFF (stock disassembly and emulation, 2026-11-13). */
+     * Measured over 2.4 GHz (21ea252 via 258a:2031, 2026-11-17): 6,793 calls in 6.794 s (999.9/s;
+     * 1000/s on consecutive 1 s intervals) with the mouse still; TIMER1 runs in every awake radio
+     * state and stops only on the way into System OFF (stock disassembly and emulation). */
     ddpi_sram_state_t *st = get_ddpi_state();
     st->burst_calls++;
 

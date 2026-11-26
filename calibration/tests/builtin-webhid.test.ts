@@ -83,6 +83,7 @@ class FakeReceiver implements Device {
   private mouse: MockGloriousSeriesOneProHidDevice | null;
   stamped: boolean; // the mouse's version reply carries DP01 at 12..19
   linkDown = 0;
+  wrapNext = 0; // simulate downlink seq-62 wrap bug on the next N relayed replies
 
   constructor(mouse: MockGloriousSeriesOneProHidDevice | null, stamped = true) {
     this.mouse = mouse;
@@ -129,6 +130,10 @@ class FakeReceiver implements Device {
     }
     const out = Uint8Array.from(this.buf);
     out.set(reply.subarray(0, n));
+    if (this.wrapNext > 0) {
+      this.wrapNext--;
+      out.set([0xa1, 0, 0, 0, 0, 0, 0, 0], 0);
+    }
     const saving = fwd[5] === 0xdf && fwd[6] === 0x04;
     const linkStall = Uint8Array.from(wait);
     linkStall[0] = 0xa4;
@@ -243,6 +248,22 @@ test("receiver: no link at first, the page waits for the mouse once", async () =
   const saved = await pageSession(rx, buildProfileJson(GAINS, 800, 16), () => waits++);
   assert.equal(waits, 1);
   assert.deepEqual([saved[3], saved[6]], [0xa1, page.OP.SAVE_FLASH]);
+});
+
+test("receiver: downlink seq-62 wrap overwrite retries immediately", async () => {
+  const doc = buildProfileJson(GAINS, 800, 16);
+  const rx = new FakeReceiver(new MockGloriousSeriesOneProHidDevice("open-directional-dpi-v1"));
+  rx.wrapNext = 1; // clobbers the version probe; detectMouse retries immediately
+  const sent = recorded(rx);
+  const t0 = performance.now();
+  const c = await page.detectMouse(rx, 5);
+  rx.wrapNext = 1; // clobbers SET_PROFILE; ddpiCommand retries with the next seq
+  const res = await page.ddpiCommand(c, page.OP.SET_PROFILE, page.encodeProfile(doc));
+  assert.ok(performance.now() - t0 < 1000, "wrap overwrite waited for the 2 s deadline");
+  assert.deepEqual(res.subarray(8, 36), page.encodeProfile(doc));
+  const relayed = sent.filter((_, i) => i % 2 === 1);
+  assert.equal(relayed.length, 5); // 0x81 (wrapped), 0x81 retry, GET_CAPS, SET_PROFILE (wrapped), SET_PROFILE retry
+  assert.equal(relayed[4]![4], relayed[3]![4]! + 1); // new seq on retry
 });
 
 test("[OpenDDPIv1] devices skip the Glorious query; an unreachable mouse is reported", async () => {
